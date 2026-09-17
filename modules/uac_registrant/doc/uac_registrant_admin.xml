@@ -101,6 +101,12 @@
 			<emphasis>uac_auth - UAC authentication module</emphasis>
 		</para>
 		</listitem>
+		<listitem>
+		<para>
+			<emphasis>usrloc - User location module (only required if the
+			"enable_usrloc_check" parameter is enabled)</emphasis>
+		</para>
+		</listitem>
 		</itemizedlist>
 		</para>
 	  </section>
@@ -208,6 +214,63 @@ modparam("uac_registrant", "enable_clustering", 1)
 		<programlisting format="linespecific">
 ...
 modparam("uac_registrant", "enable_failover", 1)
+...
+</programlisting>
+		</example>
+	</section>
+
+	<section id="param_enable_usrloc_check" xreflabel="enable_usrloc_check">
+		<title><varname>enable_usrloc_check</varname> (integer)</title>
+		<para>
+		This parameter enables gating of periodic re-registration against the
+		remote registrar (RSS) on the local registration status of the
+		corresponding user in this &osips; instance.
+		</para>
+		<para>
+		When enabled, before refreshing an already-established RSS registration,
+		the module checks - using only the <emphasis>usrloc</emphasis> module's
+		in-memory cache (the same live data exposed by the
+		<emphasis>ul_dump</emphasis> MI command; no database query is ever
+		performed) - whether the "aor" of the record still has a valid binding
+		in the <emphasis>usrloc</emphasis> module's default "location"
+		domain/table (this is not configurable - the check always runs against
+		that table). If the user is no longer bound there (e.g. the device
+		lost connectivity and its local registration expired), the RSS refresh
+		is skipped for that cycle and the RSS-side registration is allowed to
+		lapse naturally instead of being kept alive indefinitely. As soon as
+		the user's binding reappears in usrloc, RSS re-registration resumes
+		automatically on the next renewal cycle - no administrative action is
+		required.
+		</para>
+		<para>
+		This check only affects the periodic refresh of a record that is
+		already in REGISTERED_STATE. It has no effect on: a record's very
+		first registration attempt, and retries after a failed registration
+		attempt (WRONG_CREDENTIALS_STATE, REGISTER_TIMEOUT_STATE,
+		INTERNAL_ERROR_STATE, REGISTRAR_ERROR_STATE) - those always proceed
+		exactly as before, regardless of this parameter.
+		</para>
+		<para>
+		<emphasis>
+		Important: the users this module registers on behalf of must be
+		registered locally into the usrloc "location" domain (typically via
+		the registrar module's save("location") in the routing script). If
+		your deployment stores local registrations under a different domain
+		name, this check will never find them, and every RSS refresh will be
+		skipped once this parameter is enabled - i.e. the module will appear
+		to stop registering entirely.
+		</emphasis>
+		</para>
+		<para>
+		<emphasis>
+			Default value is 0 / off.
+		</emphasis>
+		</para>
+		<example>
+		<title>Set <varname>enable_usrloc_check</varname> parameter</title>
+		<programlisting format="linespecific">
+...
+modparam("uac_registrant", "enable_usrloc_check", 1)
 ...
 </programlisting>
 		</example>

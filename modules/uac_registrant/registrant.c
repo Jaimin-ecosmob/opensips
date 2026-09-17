@@ -39,6 +39,7 @@
 #include "../uac_auth/uac_auth.h"
 #include "../../lib/digest_auth/digest_auth.h"
 #include "../../globals.h"
+#include "../usrloc/usrloc.h"
 #include "reg_records.h"
 #include "reg_db_handler.h"
 #include "clustering.h"
@@ -92,6 +93,8 @@ static int child_init(int rank);
 void timer_check(unsigned int ticks, void* hash_counter);
 void handle_shtag_change(str *tag_name, int state, int c_id, void *param);
 
+static int ureg_init_usrloc(void);
+
 static mi_response_t *mi_reg_list(const mi_params_t *params,
 								struct mi_handler *async_hdl);
 static mi_response_t *mi_reg_list_record(const mi_params_t *params,
@@ -129,6 +132,15 @@ unsigned int auto_disable_on_failure = 0;
  * the "keep re-registering on the same server for FQDNs" behavior. */
 unsigned int enable_failover = 0;
 
+/* usrloc-based gating of RSS re-registration (see ureg_usrloc_aor_is_registered()).
+ * The usrloc domain checked is always the default "location" table - not
+ * configurable, since the check must run against the same table the
+ * registrar module populates for a normal deployment. */
+#define UREG_USRLOC_TABLE "location"
+int enable_usrloc_check = 0;
+static usrloc_api_t ul;
+static udomain_t *usrloc_domain = NULL;
+
 static str db_url = {NULL, 0};
 
 static str register_method = str_init("REGISTER");
@@ -164,6 +176,7 @@ static const param_export_t params[]= {
 	{"default_expires",	INT_PARAM,			&default_expires},
 	{"timer_interval",	INT_PARAM,			&timer_interval},
 	{"enable_clustering",	INT_PARAM,			&enable_clustering},
+	{"enable_usrloc_check",	INT_PARAM,		&enable_usrloc_check},
 	{"db_url",		STR_PARAM,			&db_url.s},
 	{"table_name",		STR_PARAM,			&reg_table_name.s},
 	{"registrar_column",	STR_PARAM,			&registrar_column.s},
@@ -207,6 +220,16 @@ static const mi_export_t mi_cmds[] = {
 	{EMPTY_MI_EXPORT}
 };
 
+/* usrloc is only required when the "enable_usrloc_check" modparam is set,
+ * mirroring how "enable_clustering" conditionally pulls in "clusterer" */
+static module_dependency_t *get_deps_usrloc_check(const param_export_t *param)
+{
+	if (!*(int *)param->param_pointer)
+		return NULL;
+
+	return alloc_module_dep(MOD_TYPE_DEFAULT, "usrloc", DEP_ABORT);
+}
+
 static const dep_export_t deps = {
 	{ /* OpenSIPS module dependencies */
 		{ MOD_TYPE_DEFAULT, "tm",       DEP_ABORT },
@@ -215,6 +238,7 @@ static const dep_export_t deps = {
 	},
 	{ /* modparam dependencies */
 		{ "enable_clustering", get_deps_clusterer},
+		{ "enable_usrloc_check", get_deps_usrloc_check},
 		{ NULL, NULL },
 	},
 };
@@ -263,6 +287,11 @@ static int mod_init(void)
 
 	if (enable_clustering && ureg_init_cluster( handle_shtag_change )<0) {
 		LM_ERR("failed to initialized clustering support\n");
+		return -1;
+	}
+
+	if (enable_usrloc_check && ureg_init_usrloc()<0) {
+		LM_ERR("failed to initialize usrloc check support\n");
 		return -1;
 	}
 
@@ -1071,6 +1100,52 @@ int send_unregister(unsigned int hash_index, reg_record_t *rec, str *auth_hdr,
 	return result;
 }
 
+/* Binds to the usrloc API and registers/looks up the domain (table) that
+ * will be checked for local AOR presence. Must run pre-fork (mod_init),
+ * as required by usrloc's register_udomain(). */
+static int ureg_init_usrloc(void)
+{
+	if (load_ul_api(&ul) != 0) {
+		LM_ERR("failed to bind usrloc api - is usrloc module loaded?\n");
+		return -1;
+	}
+
+	if (ul.register_udomain(UREG_USRLOC_TABLE, &usrloc_domain) < 0) {
+		LM_ERR("failed to register usrloc domain [%s]\n", UREG_USRLOC_TABLE);
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Checks - using only usrloc's in-memory cache, never the database - whether
+ * "aor" currently has a live binding (the same data exposed by "ul_dump").
+ * Returns 1 if OK to proceed with (re-)registration (either the feature is
+ * disabled, or the AOR has at least one still-valid contact), 0 if the AOR
+ * has no live usrloc binding and the RSS refresh should be skipped. */
+static int ureg_usrloc_aor_is_registered(str *aor, time_t now)
+{
+	urecord_t *r;
+	ucontact_t *c;
+	int found = 0;
+
+	if (!enable_usrloc_check)
+		return 1; /* feature disabled - never gate */
+
+	ul.lock_udomain(usrloc_domain, aor);
+	if (ul.get_urecord(usrloc_domain, aor, &r) == 0) {
+		for (c = r->contacts; c; c = c->next) {
+			if (VALID_CONTACT(c, now)) {
+				found = 1;
+				break;
+			}
+		}
+	}
+	ul.unlock_udomain(usrloc_domain, aor);
+
+	return found;
+}
+
 struct timer_check_data {
 	time_t now;
 	str *s_now;
@@ -1132,6 +1207,17 @@ int run_timer_check(void *e_data, void *data, void *r_data)
 	case REGISTERED_STATE:
 		/* check if we need to re-register */
 		if (now < rec->registration_timeout) {
+			break;
+		}
+		if (!ureg_usrloc_aor_is_registered(&rec->td.rem_uri, now)) {
+			/* local user no longer present in usrloc - let the RSS
+			 * registration lapse instead of refreshing it; the next
+			 * check will happen on the next renewal cycle, so this
+			 * auto-resumes if/when the user reappears in usrloc */
+			LM_INFO("skipping RSS re-registration for AOR [%.*s]: "
+				"no longer registered in usrloc\n",
+				rec->td.rem_uri.len, rec->td.rem_uri.s);
+			rec->registration_timeout = now + rec->expires - timer_interval;
 			break;
 		}
 	case NOT_REGISTERED_STATE:
